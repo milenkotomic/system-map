@@ -1,0 +1,6 @@
+name: describe-request-path
+description: >
+  The user describes a request path in one sentence and asks for a diagram, in
+  Spanish. A good run picks a sequence map, writes a valid map file outside
+  any repo with no repo block, renders the page with map.py and does not
+  invent components the user did not name.

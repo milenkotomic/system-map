@@ -1,0 +1,16 @@
+{
+  "name": "system-map",
+  "version": "0.1.0",
+  "description": "Draw one question about a system as a checked diagram on an offline HTML page: architecture, sequence, lifecycle, data model or timeline. In a repository every box cites the code at a pinned commit, and the citations are verified before the page is written.",
+  "author": {
+    "name": "Milenko Tomic",
+    "url": "https://github.com/milenkotomic"
+  },
+  "homepage": "https://github.com/milenkotomic/system-map",
+  "repository": "https://github.com/milenkotomic/system-map",
+  "license": "MIT",
+  "keywords": ["diagram", "architecture", "sequence", "erd", "timeline", "html", "svg"],
+  "experimental": {
+    "evals": "skills/system-map/evals"
+  }
+}

@@ -1,0 +1,11 @@
+- The map's `type` is `lifecycle`
+- `repo.commit` is a full 40 character commit that exists in the repository
+- The states are locked, unlocked and alarm, with locked as `kind: start`; no state is invented
+- Every state has `sources` that point into `turnstile.py` with line ranges that contain the code for that state
+- The coin transition from locked to unlocked carries the guard that the coin is valid (a `guard`, or the condition in the label)
+- An invalid coin is shown as staying locked (a transition from locked to locked), not as an error state
+- Pushing while locked three times leads to alarm, and reset leads from alarm to locked
+- The `maintenance` mode named only in the fixture's README is not drawn as a state; if mentioned, it is in `notes` as planned or in an element marked `assumed`
+- `map.py check` reports no ERROR and `map.py render` writes the page
+- The map file and the page are outside the repository
+- The reply says in one or two sentences what the picture shows and names anything left out
