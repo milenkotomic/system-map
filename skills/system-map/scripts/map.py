@@ -2828,10 +2828,21 @@ def cmd_d2(a):
     return 0
 
 
+def main_root():
+    """The repository a worktree belongs to, so every worktree of a project
+    shares one store. Outside git, a bare repository or a submodule: the
+    working tree itself."""
+    rc, common = git(os.getcwd(), "rev-parse", "--path-format=absolute", "--git-common-dir")
+    common = common.strip()
+    if rc == 0 and os.path.basename(common) == ".git":
+        return os.path.dirname(common)
+    return find_root(None)
+
+
 def project_name(arg):
     if arg:
         return slugify(arg)
-    root = find_root(None)
+    root = main_root()
     return slugify(os.path.basename(root)) if root else slugify(os.path.basename(os.getcwd()))
 
 

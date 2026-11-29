@@ -1,6 +1,6 @@
 {
   "name": "system-map",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Draw one question about a system as a checked diagram on an offline HTML page: architecture, sequence, lifecycle, data model, timeline, decision flow, current-state landscape, quadrant or steps. In a repository every box cites the code at a pinned commit, and the citations are verified before the page is written.",
   "author": {
     "name": "Milenko Tomic",

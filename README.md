@@ -30,7 +30,8 @@ offline HTML page.
   developer tools). The script fetches it once, caches it and embeds it.
 - **Offline and outside the repo.** The page loads nothing from the network
   and follows light or dark. Maps are stored under
-  `~/.claude/system-maps/<project>/`.
+  `~/.claude/system-maps/<project>/`, named after the main repository, so
+  every git worktree of a project shares one store.
 - **A picture for other places**: `map.py svg` writes a self-contained SVG
   for a README, a design document or another skill's page.
 - **D2 when you keep diagrams as code**: `map.py d2` writes the same facts

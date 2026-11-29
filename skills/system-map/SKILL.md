@@ -21,7 +21,7 @@ Read `references/format.md` before writing a map file. Read
 
 | Setting | Default | Change it when |
 |---|---|---|
-| Map file | the path `map.py path <slug>` prints: `~/.claude/system-maps/<project>/<YYYY-MM-DD>-<slug>.json`, never inside the repo | the user names a path |
+| Map file | the path `map.py path <slug>` prints: `~/.claude/system-maps/<project>/<YYYY-MM-DD>-<slug>.json`, never inside the repo. `<project>` is the main repository, so every git worktree shares one store | the user names a path |
 | Page | `<map file>.html` next to it, opened with `--open` | the user wants it shared: publish that HTML with the Artifact tool |
 | Picture for a README or a document | `map.py svg`, written where the user says | they ask for a link to the page instead |
 | Diagram kept as code | `map.py d2`, written where the user says, only when they ask for D2 | never by default: the map file stays the source |
