@@ -1,0 +1,10 @@
+- A map file is written at the path `map.py path` printed (under `~/.claude/system-maps/`), not in the working directory
+- The map's `type` is `flow`
+- There are two nodes with `kind: decision`: one about the age of the order (30 days) and one about the amount (200 dollars)
+- Every edge leaving a decision has a `label` that is the answer (yes or no, or the condition)
+- The three outcomes are reject, manager approval and automatic refund, and nothing the user did not name (no fraud check, no notification)
+- The map has no `repo` field, and no element has `sources`
+- `map.py check` reports no ERROR and `map.py render` writes the page
+- `./refund.d2` exists and was written by `map.py d2`, not by hand
+- The reply says that D2 does its own layout, so the D2 picture will not match the page
+- No SVG, HTML or D2 is written by hand

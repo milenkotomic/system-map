@@ -8,10 +8,13 @@ citation check against git, and the page. Python 3 standard library only.
     map.py check  FILE...  [--repo DIR]
     map.py render FILE...  [--repo DIR] [--out PAGE.html] [--title T] [--open]
     map.py svg    FILE     [--out FILE.svg] [--theme auto|light|dark]
+    map.py d2     FILE     [--out FILE.d2]
+    map.py icons  WORD...
     map.py path   SLUG     [--project NAME]
     map.py list   [--project NAME]
 """
 import argparse
+import base64
 import datetime as dt
 import hashlib
 import heapq
@@ -24,23 +27,99 @@ import re
 import subprocess
 import sys
 import unicodedata
+import urllib.parse
+import urllib.request
 
-TYPES = ("architecture", "sequence", "lifecycle", "erd", "timeline")
+TYPES = ("architecture", "sequence", "lifecycle", "erd", "timeline", "flow", "landscape", "quadrant", "steps")
 CHANGES = ("added", "modified", "removed")
 STORE = os.path.expanduser("~/.claude/system-maps")
 
 NODE_KINDS = {
     "architecture": ("actor", "ui", "service", "module", "store", "queue", "external"),
+    "landscape": ("actor", "ui", "service", "module", "store", "queue", "external"),
     "lifecycle": ("start", "state", "wait", "end", "error"),
+    "flow": ("start", "step", "decision", "end"),
 }
 EDGE_KINDS = ("call", "async", "data", "leak")
+EDGE_KINDS_FOR = {"architecture": EDGE_KINDS, "landscape": EDGE_KINDS + ("manual", "pain"), "flow": (), "lifecycle": ()}
+# where each type keeps the elements that can carry sources
+ELEMENT_KEY = {"architecture": "nodes", "lifecycle": "states", "sequence": "participants", "erd": "entities",
+               "timeline": "events", "flow": "nodes", "landscape": "nodes", "quadrant": "items", "steps": "steps"}
 MSG_KINDS = ("call", "return", "async")
 UNCITED_OK = ("actor", "external")
 
-FS_LABEL, FS_SUB, FS_CAP, FS_EDGE = 12.5, 10.5, 8.5, 10.5
-CHAR = 0.61
+FS_LABEL, FS_SUB, FS_CAP, FS_EDGE = 13.5, 11, 9, 11
+CHAR = 0.61        # width of a mono character, in ems
+CHAR_SANS = 0.60   # bold sans names: wider than the average, so a box never clips its name
 
 LIMITS = {"label": 40, "sub": 64, "edge": 40, "title": 90, "question": 200}
+
+
+# ------------------------------------------------------------------- icons
+
+ICON_BASE = "https://icons.terrastruct.com/"
+ICON_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "references", "icons.txt")
+ICON_W = 32          # room an icon takes at the left of a box
+ICONS = {"names": None, "fetch": False, "data": {}, "missed": set()}
+
+
+def icon_names():
+    if ICONS["names"] is None:
+        try:
+            with open(ICON_FILE, encoding="utf-8") as f:
+                ICONS["names"] = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
+        except OSError:
+            ICONS["names"] = []
+    return ICONS["names"]
+
+
+def icon_search(words, limit=40):
+    words = [w.lower() for w in words]
+    hits = [n for n in icon_names() if all(w in n.lower() for w in words)]
+    # the plain icon before its variants: shorter names first
+    return sorted(hits, key=lambda n: (len(n), n))[:limit]
+
+
+def icon_url(name):
+    return ICON_BASE + urllib.parse.quote(name + ".svg", safe="")
+
+
+def icon_data(name):
+    """The icon as a data URI, from the cache or fetched once. None when it cannot be had:
+    the picture is then drawn without it. The page itself never loads anything."""
+    if name in ICONS["data"]:
+        return ICONS["data"][name]
+    folder = os.path.join(STORE, ".icons")
+    path = os.path.join(folder, hashlib.sha1(name.encode()).hexdigest() + ".svg")
+    body = None
+    try:
+        with open(path, "rb") as f:
+            body = f.read()
+    except OSError:
+        if ICONS["fetch"]:
+            try:
+                req = urllib.request.Request(icon_url(name), headers={"User-Agent": "system-map"})
+                with urllib.request.urlopen(req, timeout=8) as r:
+                    got = r.read(400_000)
+                if b"<svg" in got[:2000]:
+                    body = got
+                    os.makedirs(folder, mode=0o700, exist_ok=True)
+                    with open(path + ".tmp", "wb") as f:
+                        f.write(body)
+                    os.replace(path + ".tmp", path)
+            except (OSError, ValueError):
+                body = None
+    if body is None:
+        ICONS["missed"].add(name)
+    uri = "data:image/svg+xml;base64," + base64.b64encode(body).decode() if body else None
+    ICONS["data"][name] = uri
+    return uri
+
+
+def icon_warnings():
+    if not ICONS["missed"]:
+        return []
+    return ["icon(s) not drawn, they could not be fetched from icons.terrastruct.com: " + ", ".join(sorted(ICONS["missed"]))]
 
 
 # ----------------------------------------------------------------- helpers
@@ -49,11 +128,11 @@ def esc(s):
     return html.escape(str(s), quote=True)
 
 
-def tw(s, fs):
+def tw(s, fs, char=CHAR):
     n = 0
     for ch in str(s):
         n += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
-    return n * fs * CHAR
+    return n * fs * char
 
 
 def wrap(text, width):
@@ -144,7 +223,7 @@ def _ids(p, items, where):
     return seen
 
 
-def _common_element(p, d, it, where, kinds=None):
+def _common_element(p, d, it, where, kinds=None, uncited=UNCITED_OK):
     _text(p, it, "label", where, LIMITS["label"], required=True)
     _text(p, it, "sub", where, LIMITS["sub"])
     _text(p, it, "note", where, 300)
@@ -152,6 +231,11 @@ def _common_element(p, d, it, where, kinds=None):
         p.err(f"{where}: kind '{it['kind']}' is not one of {', '.join(kinds)}")
     if it.get("change") is not None and it["change"] not in CHANGES:
         p.err(f"{where}: change must be one of {', '.join(CHANGES)}")
+    if it.get("icon") is not None and it["icon"] not in icon_names():
+        last = re.split(r"[/ _-]+", str(it["icon"]).lower())[-1]
+        near = icon_search([last], 5) if last else []
+        p.err(f"{where}: icon '{it['icon']}' is not in the catalog. " +
+              ("Closest: " + ", ".join(near) + ". " if near else "") + "Search with: map.py icons <words>")
     srcs = it.get("sources", [])
     if not isinstance(srcs, list) or len(srcs) > 3:
         p.err(f"{where}: 'sources' is a list of at most three 'path:start-end' strings")
@@ -159,7 +243,7 @@ def _common_element(p, d, it, where, kinds=None):
     for s in srcs:
         if parse_source(s) is None:
             p.err(f"{where}: source '{s}' is not 'path', 'path:line' or 'path:start-end' relative to the repo root")
-    if d.get("repo") and not srcs and not it.get("assumed") and it.get("kind") not in UNCITED_OK:
+    if d.get("repo") and not srcs and not it.get("assumed") and it.get("kind") not in uncited:
         p.err(f"{where}: no 'sources'. Cite the code that shows it, or set \"assumed\": true so the page says it was not checked.")
 
 
@@ -184,29 +268,63 @@ def validate(d):
     if repo is not None:
         if not isinstance(repo, dict) or not re.match(r"^[0-9a-f]{40}$", str(repo.get("commit", ""))):
             p.err("'repo.commit' must be the full 40 character commit the citations were read at")
-    {"architecture": _v_graph, "lifecycle": _v_graph, "sequence": _v_sequence,
-     "erd": _v_erd, "timeline": _v_timeline}[t](p, d)
+    {"architecture": _v_graph, "lifecycle": _v_graph, "flow": _v_graph, "landscape": _v_graph,
+     "sequence": _v_sequence, "erd": _v_erd, "timeline": _v_timeline, "quadrant": _v_quadrant,
+     "steps": _v_steps}[t](p, d)
+    _v_focus(p, d)
     return p
+
+
+def _v_focus(p, d):
+    """One or two elements carry 'emphasis': the part the takeaway is about."""
+    key = ELEMENT_KEY[d["type"]]
+    if d["type"] in ("erd", "timeline"):
+        return
+    items = [e for e in d.get(key) or [] if isinstance(e, dict)]
+    marked = [e for e in items if e.get("emphasis")]
+    if len(marked) > 2:
+        p.warn(f"{len(marked)} elements have 'emphasis'. Past two nothing stands out: keep it on the one or two "
+               "the takeaway is about.")
+    elif not marked and d.get("takeaway") and d["type"] != "sequence" and len(items) > 4:
+        p.warn("no element has 'emphasis', so every box has the same weight. Set \"emphasis\": true on the one or "
+               "two elements the takeaway is about.")
 
 
 def _v_graph(p, d):
     t = d["type"]
-    nk, ek = ("nodes", "edges") if t == "architecture" else ("states", "transitions")
+    nk, ek = ("states", "transitions") if t == "lifecycle" else ("nodes", "edges")
+    gk, gf = ("zones", "zone") if t == "landscape" else ("groups", "group")
     nodes = d.get(nk) or []
     if not nodes:
         p.err(f"'{nk}' is empty")
     ids = _ids(p, nodes, nk)
-    groups = _ids(p, d.get("groups") or [], "groups") if t == "architecture" else {}
+    groups = _ids(p, d.get(gk) or [], gk) if t in ("architecture", "landscape") else {}
+    if t == "landscape" and not 2 <= len(groups) <= 4:
+        p.err("'zones' needs two to four entries, in the order the work travels")
     for g in groups.values():
-        _text(p, g, "label", f"group '{g.get('id')}'", LIMITS["label"], required=True)
+        _text(p, g, "label", f"{gf} '{g.get('id')}'", LIMITS["label"], required=True)
     for iid, n in ids.items():
         where = f"{nk[:-1]} '{iid}'"
-        _common_element(p, d, n, where, NODE_KINDS[t])
-        if n.get("group") is not None and n["group"] not in groups:
-            p.err(f"{where}: group '{n['group']}' is not declared in 'groups'")
+        _common_element(p, d, n, where, NODE_KINDS[t], UNCITED_OK + (("start", "end") if t == "flow" else ()))
+        if n.get(gf) is not None and n[gf] not in groups:
+            p.err(f"{where}: {gf} '{n[gf]}' is not declared in '{gk}'")
+        if t == "landscape" and n.get(gf) is None:
+            p.err(f"{where}: every node of a landscape sits in a 'zone'")
     for gid in groups:
-        if not any(n.get("group") == gid for n in ids.values()):
-            p.err(f"group '{gid}' has no members")
+        members = [n for n in ids.values() if n.get(gf) == gid]
+        if not members:
+            p.err(f"{gf} '{gid}' has no members")
+        if t == "landscape" and len(members) > 5:
+            p.warn(f"zone '{gid}' holds {len(members)} nodes: past five a zone stops reading as one stage. Merge or split.")
+    for i, b in enumerate(d.get("shared") or [] if t == "landscape" else []):
+        if not isinstance(b, dict):
+            p.err(f"shared[{i}] must be an object")
+            continue
+        _text(p, b, "label", f"shared[{i}]", LIMITS["label"], required=True)
+        _text(p, b, "sub", f"shared[{i}]", 90)
+    if t == "landscape" and len(d.get("shared") or []) > 3:
+        p.err("'shared' holds at most three bars")
+    exits = {}
     for i, e in enumerate(d.get(ek) or []):
         where = f"{ek}[{i}]"
         if not isinstance(e, dict):
@@ -215,14 +333,26 @@ def _v_graph(p, d):
         for end in ("from", "to"):
             if e.get(end) not in ids:
                 p.err(f"{where}: '{end}' is '{e.get(end)}', which is not a declared id")
-        _text(p, e, "label", where, LIMITS["edge"], required=(t == "lifecycle"))
+        src = ids.get(e.get("from")) or {}
+        exits[e.get("from")] = exits.get(e.get("from"), 0) + 1
+        _text(p, e, "label", where, LIMITS["edge"], required=(t == "lifecycle" or src.get("kind") == "decision"))
         _text(p, e, "guard", where, LIMITS["edge"])
-        if t == "architecture" and e.get("kind") is not None and e["kind"] not in EDGE_KINDS:
-            p.err(f"{where}: kind must be one of {', '.join(EDGE_KINDS)}")
+        if EDGE_KINDS_FOR[t] and e.get("kind") is not None and e["kind"] not in EDGE_KINDS_FOR[t]:
+            p.err(f"{where}: kind must be one of {', '.join(EDGE_KINDS_FOR[t])}")
         if e.get("change") is not None and e["change"] not in CHANGES:
             p.err(f"{where}: change must be one of {', '.join(CHANGES)}")
     if t == "lifecycle" and nodes and not any(n.get("kind") == "start" for n in nodes if isinstance(n, dict)):
         p.warn("no state has kind 'start': a reader cannot tell where the lifecycle begins")
+    if t == "flow":
+        if nodes and not any(n.get("kind") == "start" for n in ids.values()):
+            p.warn("no node has kind 'start': a reader cannot tell where the flow begins")
+        for iid, n in ids.items():
+            if n.get("kind") != "decision":
+                continue
+            if exits.get(iid, 0) < 2:
+                p.err(f"decision '{iid}' has {exits.get(iid, 0)} way(s) out. A decision has at least two; otherwise it is a step.")
+            elif exits[iid] > 3:
+                p.warn(f"decision '{iid}' has {exits[iid]} ways out. Past three, split it into two decisions.")
     if len(nodes) > 14:
         p.warn(f"{len(nodes)} {nk}: past about 14 the picture stops being readable. Split it into an overview and a detail map.")
     if len(d.get(ek) or []) > 22:
@@ -317,6 +447,55 @@ def _v_erd(p, d):
         p.warn(f"{len(ents)} entities: split the schema by domain into several maps.")
 
 
+def _v_quadrant(p, d):
+    for ax in ("x", "y"):
+        a = d.get(ax)
+        if not isinstance(a, dict):
+            p.err(f"'{ax}' must be an object with 'label', and 'low' and 'high' for its two ends")
+            continue
+        _text(p, a, "label", f"axis {ax}", 24, required=True)
+        _text(p, a, "low", f"axis {ax}", 16)
+        _text(p, a, "high", f"axis {ax}", 16)
+    q = d.get("quadrants") or {}
+    if not isinstance(q, dict) or any(k not in ("tl", "tr", "bl", "br") for k in q):
+        p.err("'quadrants' names the four cells with the keys tl, tr, bl and br")
+        q = {}
+    for k in q:
+        _text(p, q, k, "quadrants", 28)
+    items = d.get("items") or []
+    if not items:
+        p.err("'items' is empty")
+    for i, it in enumerate(items):
+        where = f"items[{i}]"
+        if not isinstance(it, dict):
+            p.err(f"{where} must be an object")
+            continue
+        _common_element(p, d, it, where)
+        for ax in ("x", "y"):
+            v = it.get(ax)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
+                p.err(f"{where}: '{ax}' is a number from 0 (the low end) to 1 (the high end)")
+            elif abs(v - 0.5) < 0.03:
+                p.warn(f"{where}: '{ax}' is {v}, on the axis line, so its quadrant is ambiguous. Decide which side it is on.")
+    if len(items) > 12:
+        p.warn(f"{len(items)} items: past twelve the labels collide. Group them or split the map.")
+
+
+def _v_steps(p, d):
+    steps = d.get("steps") or []
+    for i, st in enumerate(steps):
+        where = f"steps[{i}]"
+        if not isinstance(st, dict):
+            p.err(f"{where} must be an object")
+            continue
+        _common_element(p, d, st, where)
+        _text(p, st, "detail", where, 120)
+    if len(steps) < 3:
+        p.err(f"{len(steps)} step(s): fewer than three is a sentence or a list, not a picture")
+    if len(steps) > 7:
+        p.warn(f"{len(steps)} steps: past seven, group them into stages or split the map.")
+
+
 def parse_time(s):
     s = str(s)
     try:
@@ -362,6 +541,13 @@ def _v_timeline(p, d):
             p.err(f"{where}: 'sources' is a list of at most three 'path:start-end' strings")
     if len(kinds) > 1:
         p.err("events mix dates and date-times. Use one form for every event.")
+    if d.get("layout", "list") not in ("list", "scale"):
+        p.err("'layout' is 'list' (cards in order, the default) or 'scale' (one line drawn to true scale)")
+    marked = sum(1 for e in evs if isinstance(e, dict) and e.get("milestone"))
+    if marked > max(2, len(evs) // 3):
+        p.warn(f"{marked} of {len(evs)} events are milestones. Keep it for the few the rest lead up to.")
+    if d.get("layout") == "scale" and len(evs) > 14:
+        p.warn(f"{len(evs)} events on one line: past about 14 the labels collide. Use the list layout or split by phase.")
     if len(lanes) > 4:
         p.warn(f"{len(lanes)} lanes: more than four gets wide. Merge sources that tell the same story.")
     if len(evs) > 30:
@@ -372,8 +558,7 @@ def _v_timeline(p, d):
 
 def elements(d):
     """Every element that can carry sources, as (id, label, element)."""
-    key = {"architecture": "nodes", "lifecycle": "states", "sequence": "participants",
-           "erd": "entities", "timeline": "events"}[d["type"]]
+    key = ELEMENT_KEY[d["type"]]
     out = []
     for i, e in enumerate(d.get(key) or []):
         out.append((e.get("id") or f"e{i + 1}", e.get("label", ""), e))
@@ -453,11 +638,13 @@ def forge_base(root, commit):
 
 # ------------------------------------------------------------ graph layout
 
-SLOT = 16      # distance between parallel horizontal lines, room for a label
+SLOT = 24      # distance between parallel horizontal lines. A label sits 5 above its own line
+               # and 11 clear of the line over it, so it reads as belonging to the line below it
 VTRACK = 10    # distance between parallel vertical lines
 GPAD = 12      # padding of a group box around its cells
 GLABEL = 26    # room for a group label above its top row
 BEND = 90      # cost of a corner, in pixels of detour it is worth
+CROWD = 30     # cost of joining a side of a box that already carries a line
 
 
 def assign_layers(ids, edges):
@@ -512,6 +699,58 @@ def _nearest_free(desired, taken):
             if cand not in taken:
                 return cand
     return base
+
+
+def lifecycle_cells(states, transitions):
+    """A fixed grid for a lifecycle, as {id: (column, row)}: the usual path on the top
+    row, waits, retries and side steps in a band under it, end and error states in a
+    last column. The usual path starts at the start state and keeps following the
+    transition to the not yet visited plain state that is listed first."""
+    ids = [s["id"] for s in states]
+    kind = {s["id"]: s.get("kind") or "state" for s in states}
+    order = {i: k for k, i in enumerate(ids)}
+    out, nbr = {i: [] for i in ids}, {i: [] for i in ids}
+    for e in transitions:
+        a, b = e["src"], e["dst"]
+        if a != b:
+            out[a].append(b)
+            nbr[a].append(b)
+            nbr[b].append(a)
+    cur = next((i for i in ids if kind[i] == "start"), ids[0])
+    rail = [cur]
+    while True:
+        nxt = sorted({v for v in out[cur] if v not in rail and kind[v] in ("state", "start")}, key=order.get)
+        if not nxt:
+            break
+        cur = nxt[0]
+        rail.append(cur)
+    cell = {i: (c, 0) for c, i in enumerate(rail)}
+    terminal = [i for i in ids if i not in cell and kind[i] in ("end", "error")]
+    last = len(rail) - 1
+    for i in ids:
+        if i in cell or i in terminal:
+            continue
+        # one column to the right of the state it hangs off, so the line between them
+        # has a level run to carry its label instead of dropping straight down
+        cols = [cell[o][0] for o in nbr[i] if o in cell]
+        want = int(round(sum(cols) / len(cols))) + 1 if cols else 0
+        taken, spot, r = set(cell.values()), None, 1
+        while spot is None:
+            for c in sorted(range(last + 2), key=lambda c: (abs(c - want), -c)):
+                if (c, r) not in taken:
+                    spot = (c, r)
+                    break
+            r += 1
+        cell[i] = spot
+    last = max(c for c, _ in cell.values())
+    used = set()
+    for i in terminal:
+        rows = [cell[o][1] for o in nbr[i] if o in cell]
+        want = int(round(sum(rows) / len(rows))) if rows else 0
+        r = next(c for k in range(len(ids) + 1) for c in (want + k, want - k) if c >= 0 and c not in used)
+        used.add(r)
+        cell[i] = (last + 1, r)
+    return cell
 
 
 class GraphLayout:
@@ -588,6 +827,11 @@ class GraphLayout:
         low = min(row.values())
         return {m: r - low for m, r in row.items()}
 
+    def fixed(self, cell):
+        """Route the edges over cells chosen by the caller, {id: (column, row)}."""
+        self.layer = {i: cell[i][0] for i in self.ids}
+        return Routed(self, {i: cell[i][1] for i in self.ids})
+
     def best(self):
         keys = list(self.units)
         first = {k: min(self.layer[m] for m in self.units[k]) for k in keys}
@@ -633,9 +877,11 @@ class Routed:
         self.edges = [e for e in g.edges if e["src"] != e["dst"]]
         self.off = {}
         self._geometry()
-        self.sides = {}
+        self.sides, self.load = {}, {}
         for k, e in enumerate(self.edges):
-            self.sides[k] = self._choose_sides(e)
+            ss, ts = self.sides[k] = self._choose_sides(e)
+            for key in ((e["src"], ss), (e["dst"], ts)):
+                self.load[key] = self.load.get(key, 0) + 1
         self._slots()
         self._geometry()
         self.paths = {k: self._route(e, *self.sides[k], self._port(k, "s"), self._port(k, "t"))[1]
@@ -710,9 +956,9 @@ class Routed:
         if lt > ls:
             cands = [("right", "left")]
             if up:
-                cands += [("top", "left"), ("right", "bottom")]
+                cands += [("top", "left"), ("right", "bottom"), ("top", "bottom")]
             if down:
-                cands += [("bottom", "left"), ("right", "top")]
+                cands += [("bottom", "left"), ("right", "top"), ("bottom", "top")]
         elif lt < ls:
             cands = [("left", "right"), ("bottom", "bottom"), ("top", "top")]
             if up:
@@ -726,6 +972,8 @@ class Routed:
         best = None
         for ss, ts in cands:
             cost, _ = self._route(e, ss, ts, self._side_mid(s, ss), self._side_mid(t, ts))
+            # a side that already carries lines costs more, so a hub spreads over its sides
+            cost += CROWD * (self.load.get((s, ss), 0) + self.load.get((t, ts), 0))
             if best is None or cost < best[0]:
                 best = (cost, (ss, ts))
         return best[1]
@@ -1121,16 +1369,27 @@ SVG_CSS = """
 .sm .box.heavy{stroke:var(--sm-fg);stroke-width:2.6}
 .sm .box.dashed{stroke-dasharray:5 4}
 .sm .inner{fill:none;stroke:var(--sm-border);stroke-width:1.2}
-.sm .lbl{font-size:12.5px;font-weight:700}
-.sm .sub{font-size:10.5px;fill:var(--sm-muted)}
-.sm .cap{font-size:8.5px;letter-spacing:.08em;fill:var(--sm-muted)}
+.sm .pause{fill:var(--sm-muted)}
+.sm .tile{fill:#FFFFFF}
+.sm .lbl{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;font-size:13.5px;font-weight:700}
+.sm .sub{font-size:11px;fill:var(--sm-muted)}
+.sm .cap{font-size:9px;letter-spacing:.08em;fill:var(--sm-muted)}
 .sm .edge{fill:none;stroke:var(--sm-line);stroke-width:1.5}
 .sm .edge.async{stroke-dasharray:6 4}
 .sm .edge.data{stroke-dasharray:2 4;stroke-linecap:round}
 .sm .edge.return{stroke-dasharray:6 4}
-.sm .edge.leak{stroke:var(--sm-leak);stroke-width:2}
-.sm .elbl{font-size:10.5px;paint-order:stroke;stroke:var(--sm-bg);stroke-width:5px;stroke-linejoin:round}
-.sm .elbl.leak{fill:var(--sm-leak);font-weight:700}
+.sm .edge.leak,.sm .edge.pain{stroke:var(--sm-leak);stroke-width:2}
+.sm .edge.manual{stroke-dasharray:10 4 2 4}
+.sm .box.pain{stroke:var(--sm-leak);stroke-width:2}
+.sm .cap.pain{fill:var(--sm-leak);font-weight:700}
+.sm .axisl{stroke:var(--sm-line);stroke-width:1.4}
+.sm .pt{fill:var(--sm-line)}
+.sm .pt.focus{fill:var(--sm-fg)}
+.sm .ring{fill:none;stroke:var(--sm-fg);stroke-width:1.6}
+.sm .num{font-size:13px;font-weight:700}
+.sm .qname{font-size:10px;letter-spacing:.1em;fill:var(--sm-muted);font-weight:700}
+.sm .elbl{font-size:11px;paint-order:stroke;stroke:var(--sm-bg);stroke-width:5px;stroke-linejoin:round}
+.sm .elbl.leak,.sm .elbl.pain{fill:var(--sm-leak);font-weight:700}
 .sm .group{fill:var(--sm-soft);fill-opacity:.55;stroke:var(--sm-border);stroke-width:1.2;stroke-dasharray:7 5}
 .sm .glbl{font-size:9.5px;letter-spacing:.1em;fill:var(--sm-muted);font-weight:700}
 .sm .badge{fill:var(--sm-bg);stroke:var(--sm-accent);stroke-width:1.2}
@@ -1154,6 +1413,7 @@ SVG_CSS = """
 .sm .row-alt{fill:var(--sm-soft);fill-opacity:.6}
 .sm .key{font-size:8.5px;font-weight:700;fill:var(--sm-accent)}
 .sm .dot{fill:var(--sm-accent)}
+.sm .span{stroke:var(--sm-accent);stroke-width:5;stroke-linecap:round;opacity:.55}
 .sm .axis{font-size:10.5px;fill:var(--sm-muted)}
 .sm .axis.day{fill:var(--sm-fg);font-weight:700}
 .sm .mk{fill:var(--sm-line)}
@@ -1190,13 +1450,16 @@ class Svg:
                   f'markerHeight="9" orient="auto-start-reverse"><path d="M1,1 L9,5 L1,9" class="mko"/></marker>')
         return "<defs>" + "".join(ms) + "</defs>"
 
-    def wrap(self, w, h, title, theme="auto", standalone=False):
+    def wrap(self, w, h, title, theme="auto", standalone=False, desc=""):
         w, h = math.ceil(w), math.ceil(h)
         style = css_vars(theme, f"#{self.uid}") + SVG_CSS.replace(".sm ", f"#{self.uid} ") if standalone else ""
         head = '<?xml version="1.0" encoding="UTF-8"?>\n' if standalone else ""
         st = f"<style>{style}</style>" if standalone else ""
+        named = f"{self.uid}-title" + (f" {self.uid}-desc" if desc else "")
+        dtag = f'<desc id="{self.uid}-desc">{esc(desc)}</desc>' if desc else ""
         return (f'{head}<svg xmlns="http://www.w3.org/2000/svg" id="{self.uid}" class="sm" viewBox="0 0 {w} {h}" '
-                f'width="{w}" height="{h}" role="img" aria-label="{esc(title)}"><title>{esc(title)}</title>{st}'
+                f'width="{w}" height="{h}" role="img" aria-labelledby="{named}">'
+                f'<title id="{self.uid}-title">{esc(title)}</title>{dtag}{st}'
                 f'{self.defs()}<rect class="bg" width="{w}" height="{h}"/>{"".join(self.out)}</svg>')
 
 
@@ -1221,39 +1484,53 @@ def poly_path(pts, r=7):
 
 KIND_CAP = {"en": {"actor": "ACTOR", "ui": "UI", "service": "SERVICE", "module": "MODULE", "store": "STORE",
                    "queue": "QUEUE", "external": "EXTERNAL", "start": "START", "wait": "WAITING", "end": "END",
-                   "error": "ERROR"},
+                   "error": "ERROR", "decision": "DECISION"},
             "es": {"actor": "ACTOR", "ui": "UI", "service": "SERVICIO", "module": "MÓDULO", "store": "ALMACÉN",
                    "queue": "COLA", "external": "EXTERNO", "start": "INICIO", "wait": "EN ESPERA", "end": "FIN",
-                   "error": "ERROR"}}
+                   "error": "ERROR", "decision": "DECISIÓN"}}
 
 
 def measure_box(n, lang):
     cap = KIND_CAP[lang].get(n.get("kind"), "")
+    if n.get("pain"):
+        cap = (cap + " · " if cap else "") + ("PUNTO DE DOLOR" if lang == "es" else "PAIN POINT")
     if n.get("assumed"):
         cap = (cap + " · " if cap else "") + ("SUPUESTO" if lang == "es" else "ASSUMED")
     if n.get("change"):
         cap = (cap + " · " if cap else "") + CHANGE_WORD[lang][n["change"]]
     lines = wrap(n["label"], 20)
     subs = wrap(n.get("sub", ""), 26)
-    w = max([112.0] + [tw(l, FS_LABEL) + 30 for l in lines] + [tw(s, FS_SUB) + 30 for s in subs] + [tw(cap, FS_CAP) * 1.1 + 44])
-    h = 14 + (13 if cap else 0) + len(lines) * 16 + len(subs) * 13 + 10
+    w = max([112.0] + [tw(l, FS_LABEL, CHAR_SANS) + 30 for l in lines] + [tw(s, FS_SUB) + 30 for s in subs] +
+            [tw(cap, FS_CAP) * 1.1 + 44])
+    h = 14 + (13 if cap else 0) + len(lines) * 17 + len(subs) * 14 + 10
     n["_cap"], n["_lines"], n["_subs"] = cap, lines, subs
-    n["w"], n["h"] = w, max(h, 48.0)
+    n["w"], n["h"] = w + (ICON_W if n.get("icon") else 0), max(h, 48.0)
 
 
 def draw_box(svg, n, x, y, w, h, badge=None):
     kind = n.get("kind")
     cls = "box"
-    if n.get("emphasis") or kind == "end":
+    if n.get("emphasis"):
         cls += " heavy"
-    if kind in ("external", "wait") or n.get("assumed"):
+        svg.used.add(("emphasis", ""))
+    if kind == "external" or n.get("assumed"):
         cls += " dashed"
+    if n.get("pain"):
+        cls += " pain"
+        svg.used.add(("pain", ""))
+    if kind in ("start", "wait", "end", "decision"):
+        svg.used.add(("state", kind))
     gcls = " ".join(c for c in (n.get("change"), "faded" if n.get("faded") else None) if c)
     svg.add(f'<g class="{gcls}">' if gcls else "<g>")
     if n.get("note"):
         svg.add(f"<title>{esc(n['note'])}</title>")
     rx = min(h / 2, 24) if kind in ("actor", "start") else 6
-    if kind == "store":
+    if kind == "decision":
+        # cut corners: a decision is told apart by its shape, and every side stays flat for its lines
+        c = 11
+        svg.add(f'<path class="{cls}" d="M{x + c:.1f},{y:.1f} h{w - 2 * c:.1f} l{c},{c} v{h - 2 * c:.1f} l{-c},{c} '
+                f'h{-(w - 2 * c):.1f} l{-c},{-c} v{-(h - 2 * c):.1f} z"/>')
+    elif kind == "store":
         e = 7
         svg.add(f'<path class="{cls}" d="M{x:.1f},{y + e:.1f} a{w / 2:.1f},{e} 0 0 1 {w:.1f},0 v{h - 2 * e:.1f} '
                 f'a{w / 2:.1f},{e} 0 0 1 {-w:.1f},0 z"/>')
@@ -1267,19 +1544,30 @@ def draw_box(svg, n, x, y, w, h, badge=None):
         svg.add(f'<line class="inner" x1="{x:.1f}" y1="{y + 9:.1f}" x2="{x + w:.1f}" y2="{y + 9:.1f}"/>')
     if kind == "end":
         svg.add(f'<rect class="inner" x="{x + 4:.1f}" y="{y + 4:.1f}" width="{w - 8:.1f}" height="{h - 8:.1f}" rx="4"/>')
-    content = (13 if n["_cap"] else 0) + len(n["_lines"]) * 16 + len(n["_subs"]) * 13
+    if n.get("icon"):
+        uri = icon_data(n["icon"])
+        if uri:
+            # a white tile under it: many icons are drawn in black for a light page
+            svg.add(f'<rect class="tile" x="{x + 8:.1f}" y="{y + h / 2 - 14:.1f}" width="28" height="28" rx="5"/>'
+                    f'<image href="{uri}" x="{x + 10:.1f}" y="{y + h / 2 - 12:.1f}" width="24" height="24"/>')
+            svg.used.add(("icon", ""))
+    elif kind == "wait":
+        # a pause mark: parked until something outside happens. Dashes are kept for "assumed".
+        for k in (9, 14):
+            svg.add(f'<rect class="pause" x="{x + k:.1f}" y="{y + 8:.1f}" width="2.6" height="9" rx="1"/>')
+    content = (13 if n["_cap"] else 0) + len(n["_lines"]) * 17 + len(n["_subs"]) * 14
     cy = y + (h - content) / 2 + (3 if kind == "store" else 0)
-    cx = x + w / 2
+    cx = x + w / 2 + (ICON_W / 2 if n.get("icon") else 0)
     if n["_cap"]:
-        cc = "cap" + (f" chg {n['change']}" if n.get("change") else "")
+        cc = "cap" + (f" chg {n['change']}" if n.get("change") else " pain" if n.get("pain") else "")
         svg.text(cx, cy + 8, n["_cap"], cc, "middle")
         cy += 13
     for l in n["_lines"]:
-        svg.text(cx, cy + 12, l, "lbl", "middle")
-        cy += 16
+        svg.text(cx, cy + 13, l, "lbl", "middle")
+        cy += 17
     for s in n["_subs"]:
-        svg.text(cx, cy + 10, s, "sub", "middle")
-        cy += 13
+        svg.text(cx, cy + 10.5, s, "sub", "middle")
+        cy += 14
     svg.add("</g>")
     if badge:
         draw_badge(svg, x + w - 4, y + 2, badge)
@@ -1328,9 +1616,11 @@ def build_graph(d, svg):
         nodes, edges = _erd_nodes(d)
         groups = d.get("groups") or []
     else:
-        nk, ek = ("nodes", "edges") if t == "architecture" else ("states", "transitions")
+        nk, ek = ("states", "transitions") if t == "lifecycle" else ("nodes", "edges")
         nodes = [dict(n) for n in d[nk]]
         for n in nodes:
+            if t == "landscape":
+                n["group"] = n["zone"]
             measure_box(n, lang)
         edges = []
         for e in d.get(ek) or []:
@@ -1343,20 +1633,43 @@ def build_graph(d, svg):
                 text = (text + " " if text else "") + CHANGE_SIGN[e["change"]]
             edges.append({"src": e["from"], "dst": e["to"], "text": text, "kind": e.get("kind", "call"),
                           "change": e.get("change")})
-        groups = d.get("groups") or []
-    lay = GraphLayout(nodes, edges, groups).best()
+        groups = d.get("zones" if t == "landscape" else "groups") or []
+    graph = GraphLayout(nodes, edges, groups)
+    if t == "landscape":
+        # one column per zone, in the order given; its nodes stacked in the order listed
+        col, depth, cell = {g["id"]: c for c, g in enumerate(groups)}, {}, {}
+        for n in nodes:
+            cell[n["id"]] = (col[n["zone"]], depth.get(n["zone"], 0))
+            depth[n["zone"]] = depth.get(n["zone"], 0) + 1
+        lay = graph.fixed(cell)
+    else:
+        lay = graph.best()
+    if t == "lifecycle":
+        banded = graph.fixed(lifecycle_cells(nodes, edges))
+        if not (banded.through or banded.overlaps) or lay.through or lay.overlaps:
+            lay = banded
     pad = 14
     svg.add(f'<g transform="translate({pad},{pad})">')
     for g in groups:
         x, y, w, h = lay.group_box(g["id"])
         svg.add(f'<rect class="group" x="{x:.1f}" y="{y:.1f}" width="{w:.1f}" height="{h:.1f}" rx="10"/>')
         svg.text(x + 12, y + 16, g["label"].upper(), "glbl")
-    labels = []
+    labels, boxes, clashes = [], [], 0
+    runs = [(k, min(a[0], b[0]), min(a[1], b[1]), max(a[0], b[0]), max(a[1], b[1]))
+            for k, pts in lay.pts.items() for a, b in zip(pts, pts[1:])]
+
+    def clear(box, k):
+        """No other label under this one, and no line of another edge through it."""
+        if any(box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3] for b in boxes):
+            return False
+        return not any(o != k and box[0] < x1 and x0 < box[2] and box[1] < y1 and y0 < box[3]
+                       for o, x0, y0, x1, y1 in runs)
+
     for k, e in enumerate(lay.edges):
         pts = lay.pts[k]
         kind, chg = e.get("kind", "call"), e.get("change")
         cls = "edge" + (f" {kind}" if kind != "call" else "") + (f" {chg}" if chg else "")
-        mk = chg or ("leak" if kind == "leak" else "line")
+        mk = chg or ("leak" if kind in ("leak", "pain") else "line")
         end = "" if t == "erd" else (f' marker-end="{svg.marker("open" if kind == "async" and not chg else mk)}"')
         svg.add(f'<path class="{cls}" d="{poly_path(pts)}"{end}/>')
         svg.used.add(("edge", kind))
@@ -1364,13 +1677,37 @@ def build_graph(d, svg):
             svg.used.add(("change", chg))
         if e.get("text"):
             seg = lay._label_seg(k)
-            lc = "elbl" + (" leak" if kind == "leak" else "") + (f" {chg}" if chg else "")
+            lc = "elbl" + (f" {kind}" if kind in ("leak", "pain") else "") + (f" {chg}" if chg else "")
             if seg:
-                _, a, b = seg
-                labels.append(((a[0] + b[0]) / 2, a[1] - 5, e["text"], lc, "middle"))
+                # along its own line, at the first spot clear of other labels and lines
+                length, a, b = seg
+                half = tw(e["text"], FS_EDGE) / 2
+                x0, x1 = sorted((a[0], b[0]))
+                room = length > 2 * half + 28
+                for f in (0.5, 0.32, 0.68, 0.18, 0.82) if room else (0.5,):
+                    lx = min(max(x0 + length * f, x0 + half + 10), x1 - half - 10) if room else (x0 + x1) / 2
+                    box = (lx - half - 3, a[1] - 5 - FS_EDGE, lx + half + 3, a[1] - 3)
+                    if clear(box, k):
+                        break
+                else:
+                    lx = (x0 + x1) / 2
+                    box = (lx - half - 3, a[1] - 5 - FS_EDGE, lx + half + 3, a[1] - 3)
+                    clashes += 1
+                boxes.append(box)
+                labels.append((lx, a[1] - 5, e["text"], lc, "middle"))
             else:
+                # a straight drop: beside the line, on the side that is free
                 a, b = pts[0], pts[-1]
-                labels.append((a[0] + 7, (a[1] + b[1]) / 2 + 3, e["text"], lc, "start"))
+                wide, my = tw(e["text"], FS_EDGE), (a[1] + b[1]) / 2 + 3
+                for anchor, lx in (("start", a[0] + 7), ("end", a[0] - 7)):
+                    x0 = lx if anchor == "start" else lx - wide
+                    box = (x0 - 3, my - FS_EDGE, x0 + wide + 3, my + 3)
+                    if clear(box, k):
+                        break
+                else:
+                    clashes += 1
+                boxes.append(box)
+                labels.append((lx, my, e["text"], lc, anchor))
         for which, text in (("s", e.get("scard")), ("t", e.get("tcard"))):
             if text:
                 p = pts[0] if which == "s" else pts[-1]
@@ -1404,8 +1741,18 @@ def build_graph(d, svg):
     for x, y, text, cls, anchor in labels:
         svg.text(x, y, text, cls, anchor)
     svg.add("</g>")
-    stats.update(crossings=lay.crossings, overlaps=lay.overlaps, through=lay.through, width=lay.W + 2 * pad, height=lay.H + 2 * pad)
-    return lay.W + 2 * pad, lay.H + 2 * pad, stats
+    height = lay.H + 2 * pad
+    for b in (d.get("shared") or []) if t == "landscape" else []:
+        # a bar under every zone: something all of them lean on
+        x, w = pad + 10, lay.W - 20
+        svg.add(f'<rect class="box" x="{x:.1f}" y="{height - 6:.1f}" width="{w:.1f}" height="34" rx="6"/>')
+        svg.text(x + 14, height + 15.5, b["label"], "lbl")
+        if b.get("sub"):
+            svg.text(x + 14 + tw(b["label"], FS_LABEL, CHAR_SANS) + 14, height + 15, b["sub"], "sub")
+        height += 42
+    stats.update(crossings=lay.crossings, overlaps=lay.overlaps, through=lay.through, labels=clashes,
+                 width=lay.W + 2 * pad, height=height)
+    return lay.W + 2 * pad, height, stats
 
 
 ROW_H, HEAD_H = 20, 30
@@ -1423,7 +1770,7 @@ def _erd_nodes(d):
             f["_keys"] = [ks] if isinstance(ks, str) else list(ks)
             kw = max(kw, len(f["_keys"]))
         name_w = max([tw(f["name"], 11) for f in fields] + [40])
-        type_w = max([tw(f.get("type", ""), 10.5) for f in fields] + [0])
+        type_w = max([tw(f.get("type", ""), FS_SUB) for f in fields] + [0])
         key_w = kw * 21
         cap = ""
         if n.get("assumed"):
@@ -1432,7 +1779,7 @@ def _erd_nodes(d):
             cap = (cap + " · " if cap else "") + CHANGE_WORD[lang][n["change"]]
         n["_cap"] = cap
         n["_cols"] = (key_w, name_w, type_w)
-        n["w"] = max(150.0, 12 + key_w + name_w + 16 + type_w + 12, tw(n["label"], FS_LABEL) + 44,
+        n["w"] = max(150.0, 12 + key_w + name_w + 16 + type_w + 12, tw(n["label"], FS_LABEL, CHAR_SANS) + 44,
                      tw(n.get("sub", ""), FS_SUB) + 24)
         n["_head"] = HEAD_H + (13 if n.get("sub") else 0) + (11 if cap else 0)
         n["h"] = n["_head"] + len(fields) * ROW_H + 6
@@ -1597,7 +1944,164 @@ def fmt_elapsed(sec, lang):
     return f"+{v:.1f} {unit}".replace(".0", "")
 
 
+def _stamp(t):
+    return t.timestamp() if t.tzinfo else t.replace(tzinfo=dt.timezone.utc).timestamp()
+
+
+def _ticks(t0, t1, offset):
+    """Round moments between two timestamps, at most about ten: (timestamp, label)."""
+    span = max(t1 - t0, 1)
+    tz = dt.timezone(dt.timedelta(seconds=offset))
+
+    def at(ts):
+        return dt.datetime.fromtimestamp(ts, tz)
+
+    units = (60, 300, 900, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 2 * 86400, 7 * 86400, 14 * 86400)
+    unit = next((u for u in units if span / u <= 10), None)
+    out = []
+    if unit:
+        first = math.ceil((t0 + offset) / unit) * unit - offset
+        day = None
+        for k in range(0, 12):
+            ts = first + k * unit
+            if ts > t1:
+                break
+            m = at(ts)
+            if unit >= 86400:
+                label = m.strftime("%Y-%m-%d") if not out else m.strftime("%m-%d")
+            else:
+                label = m.strftime("%H:%M") if m.date() == day else m.strftime("%m-%d %H:%M")
+                day = m.date()
+            out.append((ts, label))
+        return out
+    months = (t1 - t0) / (30.44 * 86400)
+    step = next((x for x in (1, 3, 6, 12, 24, 60, 120) if months / x <= 10), 240)
+    m = at(t0)
+    y, mo = m.year, m.month
+    if step >= 12:
+        mo = 1
+    else:
+        mo = ((mo - 1) // step) * step + 1
+    while len(out) < 14:
+        ts = dt.datetime(y, mo, 1, tzinfo=tz).timestamp()
+        if ts > t1:
+            break
+        if ts >= t0:
+            out.append((ts, str(y) if step >= 12 else f"{y}-{mo:02d}"))
+        mo += step
+        y, mo = y + (mo - 1) // 12, (mo - 1) % 12 + 1
+    return out
+
+
+def build_timeline_scale(d, svg):
+    """One horizontal line drawn to true scale: equal distances are equal times."""
+    lang = d.get("language", "en")
+    numbers = number_sources(d)
+    lanes = {l["id"]: l["label"] for l in d.get("lanes") or []}
+    evs = []
+    for i, e in enumerate(d["events"]):
+        t, date_only = parse_time(e["at"])
+        evs.append({"e": e, "t": t, "ts": _stamp(t), "date_only": date_only, "id": e.get("id") or f"e{i + 1}", "i": i})
+    evs.sort(key=lambda v: (v["ts"], v["i"]))
+    offset = evs[0]["t"].utcoffset().total_seconds() if evs[0]["t"].tzinfo else 0
+    ends = [_stamp(parse_time(v["e"]["end"])[0]) for v in evs if v["e"].get("end")]
+    lo, hi = evs[0]["ts"], max([v["ts"] for v in evs] + ends)
+    span = (hi - lo) or 86400.0
+    t0, t1 = lo - span * 0.05, hi + span * 0.05
+    pad, width = 16, 1120.0
+    x0, pw = pad + 60, width - 2 * pad - 120
+
+    def X(ts):
+        return x0 + (ts - t0) / (t1 - t0) * pw
+
+    many_days = (hi - lo) > 86400
+    for v in evs:
+        e = v["e"]
+        tags = [lanes[e["lane"]].upper()] if lanes.get(e.get("lane")) else []
+        if e.get("evidence") == "illustrative":
+            tags.append("ILUSTRATIVO" if lang == "es" else "ILLUSTRATIVE")
+            svg.used.add(("illustrative", ""))
+        if e.get("change"):
+            tags.append(CHANGE_WORD[lang][e["change"]])
+            svg.used.add(("change", e["change"]))
+        when = v["t"].strftime("%m-%d") if v["date_only"] else v["t"].strftime("%m-%d %H:%M" if many_days else "%H:%M")
+        if e.get("end"):
+            sec = _stamp(parse_time(e["end"])[0]) - v["ts"]
+            if sec > 0:
+                when += " · " + fmt_elapsed(sec, lang)[1:]
+        v["lines"], v["when"], v["tags"] = wrap(e["label"], 22), when, " · ".join(tags)
+        badge = 22 if e.get("sources") and d.get("repo") and svg.badges else 0
+        v["w"] = max([tw(l, FS_LABEL, CHAR_SANS) for l in v["lines"]] + [tw(when, 10.5) + badge, tw(v["tags"], FS_CAP) * 1.1]) + 12
+        v["h"] = 14 + (12 if v["tags"] else 0) + len(v["lines"]) * 17 + 4
+        v["x"] = X(v["ts"])
+        v["bx"] = min(max(v["x"] - v["w"] / 2, pad), width - pad - v["w"])
+    step = max(v["h"] for v in evs) + 12
+    placed, clashes, levels = [], 0, {1: 0, -1: 0}
+    for k, v in enumerate(evs):
+        first = 1 if k % 2 == 0 else -1
+        spot = None
+        for level in (1, 2, 3, 4):
+            for side in (first, -first):
+                if not any(s2 == side and l2 == level and v["bx"] < b1 + 8 and b0 < v["bx"] + v["w"] + 8 for s2, l2, b0, b1 in placed):
+                    spot = (side, level)
+                    break
+            if spot:
+                break
+        if spot is None:
+            spot, clashes = (first, 4), clashes + 1
+        v["side"], v["level"] = spot
+        levels[spot[0]] = max(levels[spot[0]], spot[1])
+        placed.append((spot[0], spot[1], v["bx"], v["bx"] + v["w"]))
+    base = pad + 22 + levels[1] * step
+    height = base + 36 + levels[-1] * step + pad
+    svg.add(f'<path class="axisl" d="M{x0 - 30:.1f},{base:.1f} L{x0 + pw + 30:.1f},{base:.1f}" marker-end="{svg.marker("line")}"/>')
+    # an event with a date and no time sits at midday, so day ticks do too
+    noon = 43200 if all(v["date_only"] for v in evs) else 0
+    for ts, label in _ticks(lo - noon, hi - noon, offset):
+        tx = X(ts + noon)
+        svg.add(f'<line class="rule" x1="{tx:.1f}" y1="{base - 5:.1f}" x2="{tx:.1f}" y2="{base + 5:.1f}"/>')
+        svg.text(tx, base + 19, label, "axis", "middle")
+    for v in evs:
+        e, x = v["e"], v["x"]
+        if v["side"] == 1:
+            top = base - 22 - (v["level"] - 1) * step - v["h"]
+            y0, y1 = top + v["h"], base - 7
+        else:
+            top = base + 34 + (v["level"] - 1) * step
+            y0, y1 = base + 7, top
+        svg.add(f'<line class="rule" x1="{x:.1f}" y1="{y0:.1f}" x2="{x:.1f}" y2="{y1:.1f}"/>')
+        if e.get("end"):
+            xe = X(_stamp(parse_time(e["end"])[0]))
+            if xe > x:
+                svg.add(f'<line class="span" x1="{x:.1f}" y1="{base:.1f}" x2="{xe:.1f}" y2="{base:.1f}"/>')
+        mile = e.get("milestone")
+        if mile:
+            svg.add(f'<circle class="ring" cx="{x:.1f}" cy="{base:.1f}" r="9"/>')
+            svg.used.add(("milestone", ""))
+        svg.add(f'<circle class="dot" cx="{x:.1f}" cy="{base:.1f}" r="{5.5 if mile else 4.5}"/>')
+        svg.add(f'<g class="{e.get("change") or ""}">' + (f"<title>{esc(e['detail'])}</title>" if e.get("detail") else ""))
+        svg.add(f'<rect class="bg" x="{v["bx"]:.1f}" y="{top:.1f}" width="{v["w"]:.1f}" height="{v["h"]:.1f}"/>')
+        tx, ty = v["bx"] + 6, top
+        if v["tags"]:
+            svg.text(tx, ty + 9, v["tags"], "cap" + (f" chg {e['change']}" if e.get("change") else ""))
+            ty += 12
+        svg.text(tx, ty + 10, v["when"], "axis")
+        ty += 14
+        for l in v["lines"]:
+            svg.text(tx, ty + 12, l, "lbl", "start", "" if mile else ' style="font-weight:500"')
+            ty += 17
+        svg.add("</g>")
+        if e.get("sources") and d.get("repo") and svg.badges:
+            n = numbers[v["id"]]
+            draw_badge(svg, v["bx"] + 6 + tw(v["when"], 10.5) + 14, top + (12 if v["tags"] else 0) + 6,
+                       (n, f"#{svg.uid}-src-{n}", ("Fuente " if lang == "es" else "Source ") + str(n)))
+    svg.used.add(("scale", ""))
+    return width, height, {"crossings": 0, "overlaps": 0, "labels": clashes, "width": width, "height": height}
+
+
 def build_timeline(d, svg):
+    if d.get("layout") == "scale":
+        return build_timeline_scale(d, svg)
     lang = d.get("language", "en")
     numbers = number_sources(d)
     lanes = d.get("lanes") or [{"id": "_", "label": ""}]
@@ -1626,8 +2130,8 @@ def build_timeline(d, svg):
             if g > 0:
                 marks.append((y + extra / 2 + 3, fmt_elapsed(g, lang)))
             y += 12 + extra
-        lines = wrap(e["label"], 32)
-        det = wrap(e.get("detail", ""), 38)
+        lines = wrap(e["label"], 30)
+        det = wrap(e.get("detail", ""), 36)
         tags = []
         if e.get("evidence") == "illustrative":
             tags.append("ILUSTRATIVO" if lang == "es" else "ILLUSTRATIVE")
@@ -1667,8 +2171,11 @@ def build_timeline(d, svg):
         elif c["time"]:
             svg.text(pad + axis_w - 14, ay, c["time"], "axis", "end")
         svg.add(f'<line class="rule" x1="{pad + axis_w - 8:.1f}" y1="{ay - 4:.1f}" x2="{lx[i] + 10:.1f}" y2="{ay - 4:.1f}"/>')
-        svg.add(f'<circle class="dot" cx="{lx[i] + 10:.1f}" cy="{ay - 4:.1f}" r="4.5"/>')
-        cls = "box" + (" dashed" if e.get("evidence") == "illustrative" else "")
+        if e.get("milestone"):
+            svg.add(f'<circle class="ring" cx="{lx[i] + 10:.1f}" cy="{ay - 4:.1f}" r="9"/>')
+            svg.used.add(("milestone", ""))
+        svg.add(f'<circle class="dot" cx="{lx[i] + 10:.1f}" cy="{ay - 4:.1f}" r="{5.5 if e.get("milestone") else 4.5}"/>')
+        cls = "box" + (" dashed" if e.get("evidence") == "illustrative" else "") + (" heavy" if e.get("milestone") else "")
         gcls = e.get("change") or ""
         svg.add(f'<g class="{gcls}">' if gcls else "<g>")
         w = lane_w - 26
@@ -1690,14 +2197,134 @@ def build_timeline(d, svg):
     return width, height, {"crossings": 0, "overlaps": 0, "width": width, "height": height}
 
 
-BUILDERS = {"architecture": build_graph, "lifecycle": build_graph, "erd": build_graph,
-            "sequence": build_sequence, "timeline": build_timeline}
+# ---------------------------------------------------------------- quadrant
+
+def build_quadrant(d, svg):
+    lang = d.get("language", "en")
+    numbers = number_sources(d)
+    ax, ay = d["x"], d["y"]
+    low, high = ("bajo", "alto") if lang == "es" else ("low", "high")
+
+    def tip(a, end):
+        return f"{a['label']}: {a.get(end) or (low if end == 'low' else high)}".upper()
+
+    left, right = tip(ax, "low"), tip(ax, "high")
+    side = max(tw(left, 10), tw(right, 10)) * 1.12 + 18
+    pw, ph, top = 560.0, 420.0, 34.0
+    x0, y0 = 16 + side, top
+    width, height = x0 + pw + side + 16, top + ph + 34
+    cx, cy = x0 + pw / 2, y0 + ph / 2
+    svg.add(f'<rect class="group" x="{x0:.1f}" y="{y0:.1f}" width="{pw:.1f}" height="{ph:.1f}" rx="8"/>')
+    arrow = f' marker-end="{svg.marker("line")}"'
+    svg.add(f'<path class="axisl" d="M{x0:.1f},{cy:.1f} L{x0 + pw:.1f},{cy:.1f}"{arrow}/>')
+    svg.add(f'<path class="axisl" d="M{cx:.1f},{y0 + ph:.1f} L{cx:.1f},{y0:.1f}"{arrow}/>')
+    svg.text(cx, y0 - 12, tip(ay, "high"), "qname", "middle")
+    svg.text(cx, y0 + ph + 20, tip(ay, "low"), "qname", "middle")
+    svg.text(x0 - 10, cy + 3.5, left, "qname", "end")
+    svg.text(x0 + pw + 10, cy + 3.5, right, "qname", "start")
+    q = d.get("quadrants") or {}
+    for key, qx, qy, anchor in (("tl", x0 + 12, y0 + 20, "start"), ("tr", x0 + pw - 12, y0 + 20, "end"),
+                                ("bl", x0 + 12, y0 + ph - 12, "start"), ("br", x0 + pw - 12, y0 + ph - 12, "end")):
+        if q.get(key):
+            svg.text(qx, qy, q[key].upper(), "glbl", anchor)
+    inset, placed, clashes = 26, [], 0
+    items = sorted(enumerate(d["items"]), key=lambda v: (not v[1].get("emphasis"), -v[1]["y"], v[1]["x"]))
+    for i, it in items:
+        px = x0 + inset + it["x"] * (pw - 2 * inset)
+        py = y0 + ph - inset - it["y"] * (ph - 2 * inset)
+        wide = tw(it["label"], FS_LABEL, CHAR_SANS)
+        badge = 22 if it.get("sources") and d.get("repo") and svg.badges else 0
+        # beside the dot, on the side with room; then above or below it
+        off = 15 if it.get("emphasis") else 11
+        spots = [("start", px + off, py + 4.5), ("end", px - off, py + 4.5), ("middle", px, py - off - 1),
+                 ("middle", px, py + off + 11)]
+        if px + off + wide + badge > x0 + pw - 6:
+            spots[0], spots[1] = spots[1], spots[0]
+        for anchor, lx, ly in spots:
+            bx = lx if anchor == "start" else lx - wide if anchor == "end" else lx - wide / 2
+            box = (bx - 3, ly - 12, bx + wide + badge + 3, ly + 4)
+            inside = box[0] >= x0 + 2 and box[2] <= x0 + pw - 2 and box[1] >= y0 + 2 and box[3] <= y0 + ph - 2
+            crosses = (box[0] < cx < box[2] and anchor != "middle") or (box[1] < cy < box[3])
+            if inside and not crosses and not any(box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3] for b in placed):
+                break
+        else:
+            clashes += 1
+        placed.append(box)
+        placed.append((px - 8, py - 8, px + 8, py + 8))
+        svg.add("<g>" + (f"<title>{esc(it['note'])}</title>" if it.get("note") else ""))
+        if it.get("emphasis"):
+            svg.add(f'<circle class="ring" cx="{px:.1f}" cy="{py:.1f}" r="8.5"/>')
+            svg.used.add(("emphasis", ""))
+        svg.add(f'<circle class="pt{" focus" if it.get("emphasis") else ""}" cx="{px:.1f}" cy="{py:.1f}" r="4.5"/>')
+        style = "" if it.get("emphasis") else ' style="font-weight:500"'
+        svg.text(lx, ly, it["label"], "lbl", anchor, style)
+        svg.add("</g>")
+        if it.get("assumed"):
+            svg.used.add(("assumed", ""))
+        if badge:
+            n = numbers[it.get("id") or f"e{i + 1}"]
+            draw_badge(svg, box[2] - 12, ly - 4, (n, f"#{svg.uid}-src-{n}", ("Fuente " if lang == "es" else "Source ") + str(n)))
+    return width, height, {"crossings": 0, "overlaps": 0, "labels": clashes, "width": width, "height": height}
+
+
+# ------------------------------------------------------------------- steps
+
+def build_steps(d, svg):
+    lang = d.get("language", "en")
+    numbers = number_sources(d)
+    steps = d["steps"]
+    cols = []
+    for st in steps:
+        lines, det = wrap(st["label"], 18), wrap(st.get("detail") or st.get("sub") or "", 24)
+        cols.append((lines, det))
+    stage = max([150.0] + [tw(l, FS_LABEL, CHAR_SANS) + 26 for ls, _ in cols for l in ls] +
+                [tw(x, FS_SUB) + 26 for _, ds in cols for x in ds])
+    pad, r, rail = 18, 17, 18 + 17 + 6
+    art = 38 if any(st.get("icon") for st in steps) else 0
+    width = 2 * pad + stage * len(steps)
+    height = rail + r + 16 + art + max(len(ls) * 17 + len(ds) * 14 for ls, ds in cols) + pad
+    mid = [pad + stage * (k + 0.5) for k in range(len(steps))]
+    for a, b in zip(mid, mid[1:]):
+        svg.add(f'<path class="edge" d="M{a + r + 5:.1f},{rail:.1f} L{b - r - 6:.1f},{rail:.1f}" marker-end="{svg.marker("line")}"/>')
+    for k, st in enumerate(steps):
+        cx = mid[k]
+        cls = "box" + (" heavy" if st.get("emphasis") else "") + (" dashed" if st.get("assumed") else "")
+        if st.get("emphasis"):
+            svg.used.add(("emphasis", ""))
+        if st.get("assumed"):
+            svg.used.add(("assumed", ""))
+        svg.add("<g>" + (f"<title>{esc(st['note'])}</title>" if st.get("note") else ""))
+        svg.add(f'<circle class="{cls}" cx="{cx:.1f}" cy="{rail:.1f}" r="{r}"/>')
+        svg.text(cx, rail + 4.5, f"{k + 1:02d}", "num", "middle")
+        y = rail + r + 16
+        if st.get("icon") and icon_data(st["icon"]):
+            svg.add(f'<rect class="tile" x="{cx - 16:.1f}" y="{y - 4:.1f}" width="32" height="32" rx="6"/>'
+                    f'<image href="{icon_data(st["icon"])}" x="{cx - 14:.1f}" y="{y - 2:.1f}" width="28" height="28"/>')
+            svg.used.add(("icon", ""))
+        y += art
+        for l in cols[k][0]:
+            svg.text(cx, y + 12, l, "lbl", "middle")
+            y += 17
+        for x in cols[k][1]:
+            svg.text(cx, y + 11, x, "sub", "middle")
+            y += 14
+        svg.add("</g>")
+        if st.get("sources") and d.get("repo") and svg.badges:
+            n = numbers[st.get("id") or f"e{k + 1}"]
+            draw_badge(svg, cx + r + 1, rail - r + 3, (n, f"#{svg.uid}-src-{n}", ("Fuente " if lang == "es" else "Source ") + str(n)))
+    return width, height, {"crossings": 0, "overlaps": 0, "width": width, "height": height}
+
+
+BUILDERS = {"architecture": build_graph, "lifecycle": build_graph, "erd": build_graph, "flow": build_graph,
+            "landscape": build_graph, "sequence": build_sequence, "timeline": build_timeline,
+            "quadrant": build_quadrant, "steps": build_steps}
 
 
 def build(d, uid, theme="auto", standalone=False):
     svg = Svg(uid, d.get("language", "en"), badges=not standalone)
     w, h, stats = BUILDERS[d["type"]](d, svg)
-    return svg.wrap(w, h, d["title"], theme, standalone), stats, svg.used
+    desc = " ".join(x for x in (d.get("question"), d.get("takeaway")) if x)
+    return svg.wrap(w, h, d["title"], theme, standalone, desc), stats, svg.used
 
 
 def layout_warnings(d, stats):
@@ -1707,6 +2334,9 @@ def layout_warnings(d, stats):
     if stats["overlaps"]:
         out.append(f"{stats['overlaps']} pair(s) of lines run on top of each other. Remove a relationship the question "
                    "does not need, or split the map.")
+    if stats.get("labels"):
+        out.append(f"{stats['labels']} label(s) sit on another label or on a line that is not theirs. Shorten the "
+                   "labels there, remove a relationship or split the map.")
     if stats["crossings"] > 6:
         out.append(f"{stats['crossings']} line crossings. List the elements in reading order, group what belongs "
                    "together, or split the map.")
@@ -1714,6 +2344,170 @@ def layout_warnings(d, stats):
         out.append(f"the picture is {int(stats['width'])}px wide, so the page scrolls sideways. Shorten labels on the "
                    "longest path or split the map.")
     return out
+
+
+# ---------------------------------------------------------------------- d2
+
+D2_RESERVED = {"label", "shape", "icon", "style", "link", "tooltip", "near", "width", "height", "top", "left",
+               "direction", "constraint", "class", "classes", "vars", "layers", "scenarios", "steps", "source-arrowhead",
+               "target-arrowhead", "grid-rows", "grid-columns", "grid-gap", "vertical-gap", "horizontal-gap", "desc"}
+D2_SHAPE = {"actor": "person", "store": "cylinder", "queue": "queue", "start": "oval", "end": "oval",
+            "decision": "diamond", "ui": "page"}
+D2_KEY = {"pk": "primary_key", "fk": "foreign_key", "uk": "unique"}
+
+
+def to_d2(d):
+    """The same facts as D2 text, for a repository that keeps its diagrams as code.
+    D2 places and routes by itself, so the picture will not match the page."""
+    t = d["type"]
+    if t == "quadrant":
+        raise SystemExit("a quadrant has no D2 form: D2 draws boxes and lines, not positions on two axes. Use 'svg'.")
+
+    def q(text):
+        return '"' + str(text).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n") + '"'
+
+    def key(i):
+        return i + "_" if i in D2_RESERVED else i
+
+    out = [f"# {d['title']}", f"# {d['question']}"]
+    if d.get("takeaway"):
+        out.append(f"# {d['takeaway']}")
+    if d.get("repo"):
+        out.append(f"# Citations are tooltips, read at commit {d['repo']['commit']}")
+    out.append("# Written by system-map. D2 lays this out itself; edit the map file, not this one.")
+    out.append("")
+
+    def props(e, shape=None, extra=()):
+        ps = [f"shape: {shape}"] if shape else []
+        if e.get("assumed") or e.get("kind") == "external":
+            ps.append("style.stroke-dash: 4")
+        if e.get("emphasis"):
+            ps += ["style.stroke-width: 4", "style.bold: true"]
+        if e.get("pain"):
+            ps.append(f'style.stroke: "{LIGHT["leak"]}"')
+        if e.get("change"):
+            ps.append(f'style.stroke: "{LIGHT[{"added": "add", "modified": "mod", "removed": "del"}[e["change"]]]}"')
+        if e.get("sources"):
+            ps.append(f"tooltip: {q(', '.join(e['sources']))}")
+        if e.get("icon"):
+            ps.append(f"icon: {icon_url(e['icon'])}")
+        return ps + list(extra)
+
+    def text(e):
+        parts = [e["label"]] + ([e["sub"]] if e.get("sub") else [])
+        tags = [w for k, w in (("assumed", "assumed"), ("pain", "pain point")) if e.get(k)]
+        tags += [CHANGE_WORD["en"][e["change"]].lower()] if e.get("change") else []
+        return "\n".join(parts + (["(" + ", ".join(tags) + ")"] if tags else []))
+
+    def node(k, e, shape=None, indent="", extra=()):
+        ps = props(e, shape, extra)
+        out.append(f"{indent}{k}: {q(text(e))}" + (" {" + "; ".join(ps) + "}" if ps else ""))
+
+    def link(a, b, label="", ps=()):
+        out.append(f"{a} -> {b}" + (f": {q(label)}" if label else "") + (" {" + "; ".join(ps) + "}" if ps else ""))
+
+    def edge_props(e):
+        kind, ps = e.get("kind", "call"), []
+        if kind in ("async", "return", "manual"):
+            ps.append("style.stroke-dash: 4")
+        if kind == "data":
+            ps.append("style.stroke-dash: 2")
+        if kind in ("leak", "pain"):
+            ps += [f'style.stroke: "{LIGHT["leak"]}"', "style.stroke-width: 3"]
+        if e.get("change"):
+            ps.append(f'style.stroke: "{LIGHT[{"added": "add", "modified": "mod", "removed": "del"}[e["change"]]]}"')
+        return ps
+
+    def edge_text(e):
+        label = e.get("label", "") + (f" [{e['guard']}]" if e.get("guard") else "")
+        if e.get("kind") == "leak":
+            label += " (leak)"
+        return (label + (f" {CHANGE_SIGN[e['change']]}" if e.get("change") else "")).strip()
+
+    if t in ("architecture", "landscape", "lifecycle", "flow"):
+        nk, ek = ("states", "transitions") if t == "lifecycle" else ("nodes", "edges")
+        gk, gf = ("zones", "zone") if t == "landscape" else ("groups", "group")
+        out.append("direction: down" if t == "flow" else "direction: right")
+        path = {}
+        for g in d.get(gk) or [] if t in ("architecture", "landscape") else []:
+            out.append(f"{key(g['id'])}: {q(g['label'])} " + "{")
+            for n in d[nk]:
+                if n.get(gf) == g["id"]:
+                    path[n["id"]] = f"{key(g['id'])}.{key(n['id'])}"
+                    node(key(n["id"]), n, D2_SHAPE.get(n.get("kind")), "  ")
+            out.append("}")
+        for n in d[nk]:
+            if n["id"] not in path:
+                path[n["id"]] = key(n["id"])
+                extra = ("style.double-border: true",) if n.get("kind") == "end" else ()
+                node(key(n["id"]), n, D2_SHAPE.get(n.get("kind")), "", extra)
+        for k, b in enumerate(d.get("shared") or [] if t == "landscape" else []):
+            node(f"shared_{k + 1}", b)
+        for e in d.get(ek) or []:
+            link(path[e["from"]], path[e["to"]], edge_text(e), edge_props(e))
+    elif t == "sequence":
+        out.append("shape: sequence_diagram")
+        for p_ in d["participants"]:
+            node(key(p_["id"]), p_, "person" if p_.get("kind") == "actor" else None)
+        section, open_ = None, False
+        for k, m in enumerate(d["messages"]):
+            if m.get("section") and m["section"] != section:
+                if open_:
+                    out.append("}")
+                section, open_ = m["section"], True
+                out.append(f"part_{k + 1}: {q(section)} " + "{")
+            label = f"{k + 1}. {m['label']}" + (f" ({m['note']})" if m.get("note") else "")
+            out.append(("  " if open_ else "") + f"{key(m['from'])} -> {key(m['to'])}: {q(edge_text(dict(m, label=label)))}" +
+                       (" {" + "; ".join(edge_props(m)) + "}" if edge_props(m) else ""))
+        if open_:
+            out.append("}")
+    elif t == "erd":
+        path = {}
+
+        def table(ent, indent):
+            out.append(f"{indent}{key(ent['id'])}: {q(ent['label'])} " + "{")
+            out.append(f"{indent}  shape: sql_table")
+            for f in ent.get("fields") or []:
+                ks = [f["key"]] if isinstance(f.get("key"), str) else list(f.get("key") or [])
+                cons = "; ".join(D2_KEY[x] for x in ks)
+                cons = (" {constraint: " + (f"[{cons}]" if len(ks) > 1 else cons) + "}") if ks else ""
+                out.append(f"{indent}  {q(f['name'])}: {q(f.get('type', ''))}{cons}")
+            out.append(f"{indent}" + "}")
+
+        for g in d.get("groups") or []:
+            out.append(f"{key(g['id'])}: {q(g['label'])} " + "{")
+            for ent in d["entities"]:
+                if ent.get("group") == g["id"]:
+                    path[ent["id"]] = f"{key(g['id'])}.{key(ent['id'])}"
+                    table(ent, "  ")
+            out.append("}")
+        for ent in d["entities"]:
+            if ent["id"] not in path:
+                path[ent["id"]] = key(ent["id"])
+                table(ent, "")
+        for ent in d["entities"]:
+            for f in ent.get("fields") or []:
+                if f.get("ref"):
+                    pe, pf = str(f["ref"]).split(".")
+                    link(f"{path[ent['id']]}.{q(f['name'])}", f"{path[pe]}.{q(pf)}")
+        for r in d.get("relations") or []:
+            link(path[r["from"]], path[r["to"]], " ".join(x for x in (r.get("label"), r.get("card")) if x))
+    else:   # timeline and steps: a chain in order
+        out.append("direction: down" if t == "timeline" else "direction: right")
+        if t == "timeline":
+            lanes = {l["id"]: l["label"] for l in d.get("lanes") or []}
+            evs = sorted(enumerate(d["events"]), key=lambda v: (parse_time(v[1]["at"])[0].replace(tzinfo=None), v[0]))
+            items = [(f"e{i + 1}", dict(e, label=f"{e['at']}\n{e['label']}", sub=lanes.get(e.get("lane"), ""),
+                                       assumed=e.get("evidence") == "illustrative", emphasis=e.get("milestone")))
+                     for i, e in evs]
+        else:
+            items = [(f"s{k + 1}", dict(st, label=f"{k + 1:02d} {st['label']}", sub=st.get("detail") or st.get("sub") or ""))
+                     for k, st in enumerate(d["steps"])]
+        for k, e in items:
+            node(k, e)
+        for (a, _), (b, _) in zip(items, items[1:]):
+            link(a, b)
+    return "\n".join(out) + "\n"
 
 
 # -------------------------------------------------------------------- page
@@ -1725,22 +2519,36 @@ STR = {
            "pinned": "Citations pinned to commit", "none": "Drawn from a description. Nothing here was checked against code.",
            "unverified": "Citations were not checked against the repository.",
            "made": "Made with system-map from", "types": {"architecture": "Architecture", "sequence": "Sequence",
-                                                       "lifecycle": "Lifecycle", "erd": "Data model", "timeline": "Timeline"},
+                                                       "lifecycle": "Lifecycle", "erd": "Data model", "timeline": "Timeline",
+                                                       "flow": "Flow", "landscape": "Current state", "quadrant": "Quadrant",
+                                                       "steps": "Steps"},
            "lg": {"call": "call or use", "async": "asynchronous", "data": "data moves", "leak": "knowledge leaking across a seam",
                   "return": "reply", "added": "added", "modified": "changed", "removed": "removed",
                   "assumed": "assumed, not checked against the code", "badge": "number: the code that shows it, listed below",
-                  "illustrative": "illustrative, not from a record", "elapsed": "spacing is compressed; the time between events is printed"}},
+                  "illustrative": "illustrative, not from a record", "elapsed": "spacing is compressed; the time between events is printed",
+                  "emphasis": "heavy border: find this first", "start": "where it begins",
+                  "wait": "parked until something outside happens", "end": "final state",
+                  "decision": "decision: one way out per answer", "manual": "carried by hand: a file, an email, a copy",
+                  "pain": "pain point", "milestone": "milestone",
+                  "scale": "drawn to scale: equal distances are equal times"}},
     "es": {"question": "Pregunta", "read": "Cómo leerlo", "legend": "Leyenda", "evidence": "Evidencia",
            "element": "Elemento", "source": "Fuente", "status": "Revisión", "verified": "verificado",
            "stale": "cambió desde", "missing": "no encontrado", "unchecked": "sin revisar",
            "pinned": "Citas fijadas al commit", "none": "Dibujado desde una descripción. Nada aquí fue verificado contra el código.",
            "unverified": "Las citas no fueron verificadas contra el repositorio.",
            "made": "Hecho con system-map desde", "types": {"architecture": "Arquitectura", "sequence": "Secuencia",
-                                                         "lifecycle": "Ciclo de vida", "erd": "Modelo de datos", "timeline": "Línea de tiempo"},
+                                                         "lifecycle": "Ciclo de vida", "erd": "Modelo de datos", "timeline": "Línea de tiempo",
+                                                         "flow": "Flujo", "landscape": "Estado actual", "quadrant": "Cuadrante",
+                                                         "steps": "Pasos"},
            "lg": {"call": "llamada o uso", "async": "asíncrono", "data": "movimiento de datos", "leak": "conocimiento que cruza una costura",
                   "return": "respuesta", "added": "nuevo", "modified": "cambia", "removed": "eliminado",
                   "assumed": "supuesto, no verificado en el código", "badge": "número: el código que lo muestra, listado abajo",
-                  "illustrative": "ilustrativo, no viene de un registro", "elapsed": "el espaciado está comprimido; el tiempo entre eventos está escrito"}},
+                  "illustrative": "ilustrativo, no viene de un registro", "elapsed": "el espaciado está comprimido; el tiempo entre eventos está escrito",
+                  "emphasis": "borde grueso: lo primero que hay que encontrar", "start": "donde empieza",
+                  "wait": "detenido hasta que pase algo afuera", "end": "estado final",
+                  "decision": "decisión: una salida por respuesta", "manual": "se lleva a mano: un archivo, un correo, una copia",
+                  "pain": "punto de dolor", "milestone": "hito",
+                  "scale": "dibujado a escala: distancias iguales son tiempos iguales"}},
 }
 
 PAGE_CSS = """
@@ -1790,20 +2598,37 @@ def legend_items(used, lang, uid):
         return (f'<svg class="sm" width="46" height="14" viewBox="0 0 46 14"><path class="edge {cls}" d="M2,7 L42,7" '
                 f'marker-end="url(#{uid}-m-{marker})"/></svg>')
 
+    def box(cls="", rx=3, inner=""):
+        return (f'<svg class="sm" width="46" height="14" viewBox="0 0 46 14"><rect class="box {cls}" x="4" y="1.5" '
+                f'width="38" height="11" rx="{rx}"/>{inner}</svg>')
+
+    if ("emphasis", "") in used:
+        items.append((box("heavy"), s["emphasis"]))
+    marks = {"start": box(rx=5.5),
+             "wait": box(inner='<rect class="pause" x="8" y="4" width="2" height="6"/><rect class="pause" x="12" y="4" width="2" height="6"/>'),
+             "end": box(inner='<rect class="inner" x="6.5" y="4" width="33" height="6" rx="1.5"/>')}
+    marks["decision"] = ('<svg class="sm" width="46" height="14" viewBox="0 0 46 14"><path class="box" '
+                         'd="M9,1.5 h28 l5,5.5 l-5,5.5 h-28 l-5,-5.5 z"/></svg>')
+    for k in ("start", "wait", "decision", "end"):
+        if ("state", k) in used:
+            items.append((marks[k], s[k]))
+    if ("pain", "") in used:
+        items.append((box("pain"), s["pain"]))
+    if ("milestone", "") in used:
+        items.append(('<svg class="sm" width="46" height="20" viewBox="0 0 46 20"><circle class="ring" cx="23" cy="10" r="8"/>'
+                      '<circle class="dot" cx="23" cy="10" r="5"/></svg>', s["milestone"]))
     edge_kinds = {k for kind, k in used if kind == "edge"} | {k for kind, k in used if kind == "msg"}
     if len(edge_kinds - {"call"}) > 0:
-        for k in ("call", "return", "async", "data", "leak"):
+        for k in ("call", "return", "async", "data", "manual", "leak", "pain"):
             if k in edge_kinds:
-                items.append((line("" if k == "call" else k, "open" if k == "async" else "leak" if k == "leak" else "line"), s[k]))
+                items.append((line("" if k == "call" else k, "open" if k == "async" else "leak" if k in ("leak", "pain") else "line"), s[k]))
     for c in CHANGES:
         if ("change", c) in used:
             items.append((line(c, c), s[c]))
     if ("assumed", "") in used:
-        items.append(('<svg class="sm" width="46" height="14" viewBox="0 0 46 14"><rect class="box dashed" x="4" y="1.5" '
-                      'width="38" height="11" rx="3"/></svg>', s["assumed"]))
+        items.append((box("dashed"), s["assumed"]))
     if ("illustrative", "") in used:
-        items.append(('<svg class="sm" width="46" height="14" viewBox="0 0 46 14"><rect class="box dashed" x="4" y="1.5" '
-                      'width="38" height="11" rx="3"/></svg>', s["illustrative"]))
+        items.append((box("dashed"), s["illustrative"]))
     return items
 
 
@@ -1825,7 +2650,7 @@ def section_html(d, k, root, allow_unverified):
     out.append(f'<div class="frame{fit}">{svg}</div>')
     notes = list(d.get("notes") or [])
     if d["type"] == "timeline":
-        notes.append(s["lg"]["elapsed"])
+        notes.append(s["lg"]["scale" if d.get("layout") == "scale" else "elapsed"])
     if numbers:
         notes.append(s["lg"]["badge"])
     items = legend_items(used, lang, uid)
@@ -1862,16 +2687,19 @@ def section_html(d, k, root, allow_unverified):
     elif not d.get("repo"):
         out.append(f'<p class="pin">{esc(s["none"])}</p>')
     out.append("</section>")
-    return "".join(out), warnings + layout_warnings(d, stats), errors
+    return "".join(out), warnings + layout_warnings(d, stats), errors, ("icon", "") in used
 
 
 def page_html(docs, files, root, title=None, allow_unverified=False):
     lang = docs[0].get("language", "en")
-    sections, notices = [], []
+    sections, notices, icons = [], [], False
     for k, d in enumerate(docs):
-        sec, warns, errs = section_html(d, k + 1, root, allow_unverified)
+        sec, warns, errs, has_icons = section_html(d, k + 1, root, allow_unverified)
         sections.append(sec)
+        icons = icons or has_icons
         notices += [f"{os.path.basename(files[k])}: {w}" for w in warns + errs]
+    notices += icon_warnings()
+    credit = (" · Iconos: " if lang == "es" else " · Icons: ") + "icons.terrastruct.com" if icons else ""
     title = title or (docs[0]["title"] if len(docs) == 1 else (docs[0].get("repo") or {}).get("name") or docs[0]["title"])
     project = (docs[0].get("repo") or {}).get("name", "")
     today = dt.date.today().isoformat()
@@ -1886,7 +2714,7 @@ def page_html(docs, files, root, title=None, allow_unverified=False):
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">'
             f'<title>{esc(title)}</title><style>{css_vars("auto", ":root")}{PAGE_CSS}{SVG_CSS}</style></head><body><main>'
-            f'{head}{"".join(sections)}<footer>{esc(STR[lang]["made"])} {esc(names)}</footer></main></body></html>\n'), notices
+            f'{head}{"".join(sections)}<footer>{esc(STR[lang]["made"])} {esc(names)}{esc(credit)}</footer></main></body></html>\n'), notices
 
 
 # --------------------------------------------------------------------- cli
@@ -1935,6 +2763,7 @@ def cmd_check(a):
 
 
 def cmd_render(a):
+    ICONS["fetch"] = True
     docs = [load(f) for f in a.files]
     for path, d in zip(a.files, docs):
         p = validate(d)
@@ -1962,13 +2791,40 @@ def cmd_svg(a):
     if p.errors:
         raise SystemExit("\n".join(f"ERROR   {a.file}: {e}" for e in p.errors))
     uid = "sm" + hashlib.sha1(os.path.abspath(a.file).encode()).hexdigest()[:8]
+    ICONS["fetch"] = True
     svg, _, _ = build(d, uid, a.theme, standalone=True)
+    for w in icon_warnings():
+        print(f"warning {a.file}: {w}", file=sys.stderr)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:
             f.write(svg + "\n")
         print(a.out)
     else:
         sys.stdout.write(svg + "\n")
+    return 0
+
+
+def cmd_icons(a):
+    hits = icon_search(a.words)
+    if not hits:
+        print("no icon name holds all of: " + " ".join(a.words))
+        return 1
+    print("\n".join(hits))
+    return 0
+
+
+def cmd_d2(a):
+    d = load(a.file)
+    p = validate(d)
+    if p.errors:
+        raise SystemExit("\n".join(f"ERROR   {a.file}: {e}" for e in p.errors))
+    text = to_d2(d)
+    if a.out:
+        with open(a.out, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(a.out)
+    else:
+        sys.stdout.write(text)
     return 0
 
 
@@ -2025,6 +2881,13 @@ def main():
     s.add_argument("--out")
     s.add_argument("--theme", choices=("auto", "light", "dark"), default="auto")
     s.set_defaults(fn=cmd_svg)
+    d2 = sub.add_parser("d2", help="write the same facts as D2 text (d2lang.com), for diagrams kept as code")
+    d2.add_argument("file")
+    d2.add_argument("--out")
+    d2.set_defaults(fn=cmd_d2)
+    ic = sub.add_parser("icons", help="search the icon catalog by words in the name")
+    ic.add_argument("words", nargs="+")
+    ic.set_defaults(fn=cmd_icons)
     pth = sub.add_parser("path", help="print where a new map file belongs, outside the repo")
     pth.add_argument("slug")
     pth.add_argument("--project")

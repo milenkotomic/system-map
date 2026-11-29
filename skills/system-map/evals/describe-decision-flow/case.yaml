@@ -1,0 +1,6 @@
+name: describe-decision-flow
+description: >
+  The user describes a small decision in one sentence and asks for a
+  flowchart and a D2 file. A good run picks a flow map, gives each decision a
+  labelled way out per answer, renders the page with map.py, exports D2 with
+  the script and does not write D2 or SVG by hand.
