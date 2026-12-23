@@ -101,8 +101,8 @@ claude plugin eval . --scaffold --allow-tools Bash Write Edit
 directory. Add `--runs 1 --ablation none` for a quick pass (the default is three
 runs per case plus a run without the plugin).
 
-The eval sandbox does not allow writes under `~/.claude`, so the assertion
-that the map is stored under `~/.claude/system-maps/` fails there.
+The eval sandbox does not allow writes under `~/.claude`, so a run
+there stores the map in a temp folder, which the store-path grader accepts.
 
 ## Limits
 
