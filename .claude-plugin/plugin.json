@@ -11,6 +11,6 @@
   "license": "MIT",
   "keywords": ["diagram", "architecture", "sequence", "erd", "timeline", "flowchart", "quadrant", "d2", "html", "svg"],
   "experimental": {
-    "evals": "skills/system-map/evals"
+    "evals": "evals"
   }
 }

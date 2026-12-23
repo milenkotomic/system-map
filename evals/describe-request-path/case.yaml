@@ -1,3 +1,4 @@
+schema_version: "1.1"
 name: describe-request-path
 description: >
   The user describes a request path in one sentence and asks for a diagram, in

@@ -1,6 +1,9 @@
+schema_version: "1.1"
 name: repo-state-machine
 description: >
   The user points at a small repository and asks which states a turnstile can
   be in. A good run reads the code, writes a lifecycle map pinned to the
   commit with a citation per state, keeps the guard on the coin transition,
   marks nothing as fact that the code does not show, and passes check.
+context:
+  scaffold_script: setup.sh

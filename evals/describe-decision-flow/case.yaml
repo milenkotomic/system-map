@@ -1,3 +1,4 @@
+schema_version: "1.1"
 name: describe-decision-flow
 description: >
   The user describes a small decision in one sentence and asks for a

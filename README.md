@@ -86,7 +86,23 @@ Each of these uses system-map when it is installed and works without it:
   be used, for `map.py icons` to search
 - `skills/system-map/scripts/map.py`: validation, layout, routing, citation
   check, page and SVG; Python 3 standard library only
-- `skills/system-map/evals/`: test cases for `claude plugin eval`
+- `evals/`: test cases for `claude plugin eval`
+
+## Evals
+
+`evals/` holds the cases for `claude plugin eval`: one folder per case with the
+prompt, a `setup.sh` where the case needs files, and one grader per assertion.
+
+```
+claude plugin eval . --scaffold --allow-tools Bash Write Edit
+```
+
+`--scaffold` runs each case's `setup.sh`, which prepares the run's working
+directory. Add `--runs 1 --ablation none` for a quick pass (the default is three
+runs per case plus a run without the plugin).
+
+The eval sandbox does not allow writes under `~/.claude`, so the assertion
+that the map is stored under `~/.claude/system-maps/` fails there.
 
 ## Limits
 
